@@ -5,6 +5,14 @@ interface Pattern {
   label: string;
   regex: RegExp;
   severity: Finding["severity"];
+  /** Restricts the pattern to matching files; all text files when absent. */
+  appliesTo?: (rel: string) => boolean;
+}
+
+/** `.env*`, YAML and properties files, where values are commonly unquoted. */
+function isKeyValueFile(rel: string): boolean {
+  const base = rel.split("/").pop() ?? rel;
+  return base.startsWith(".env") || /\.(ya?ml|properties)$/i.test(base);
 }
 
 const PATTERNS: Pattern[] = [
@@ -22,9 +30,17 @@ const PATTERNS: Pattern[] = [
       /\b(?:api[_-]?key|secret|token|password|passwd|access[_-]?key)\b\s*[:=]\s*['"][^'"\s]{8,}['"]/i,
     severity: "high",
   },
+  {
+    label: "Generic assigned secret",
+    // Unquoted `KEY=value` / `key: value`; values starting with a quote or `$`/`{` (references) are excluded.
+    regex:
+      /^\s*(?:export\s+)?[\w.-]*(?:api[_-]?key|secret|token|password|passwd|access[_-]?key)[\w.-]*\s*[:=]\s*[^'"\s#${][^\s#]{7,}/i,
+    severity: "high",
+    appliesTo: isKeyValueFile,
+  },
 ];
 
-/** Substrings that mark a match as a placeholder, not a real secret. */
+/** Substrings that mark a matched value as a placeholder, not a real secret. */
 const PLACEHOLDER = [
   "example",
   "changeme",
@@ -34,9 +50,7 @@ const PLACEHOLDER = [
   "xxxx",
   "process.env",
   "import.meta.env",
-  "<",
   "dummy",
-  "test",
   "sample",
 ];
 
@@ -56,10 +70,13 @@ export const secretsScanner = {
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (line.length > 500) continue; // skip minified/blob lines
-        const lower = line.toLowerCase();
         for (const p of PATTERNS) {
-          if (!p.regex.test(line)) continue;
-          if (PLACEHOLDER.some((ph) => lower.includes(ph))) continue;
+          if (p.appliesTo && !p.appliesTo(rel)) continue;
+          const match = p.regex.exec(line);
+          if (!match) continue;
+          // Judge the matched value only; words elsewhere on the line say nothing about it.
+          const value = match[0].toLowerCase();
+          if (PLACEHOLDER.some((ph) => value.includes(ph))) continue;
           findings.push(
             makeFinding("SECRET", ++n, {
               title: `Possible ${p.label} in ${rel}`,
